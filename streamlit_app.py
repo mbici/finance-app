@@ -1,6 +1,536 @@
 import streamlit as st
+import pandas as pd
+import numpy as np
 
-st.title("🎈 My new app")
-st.write(
-    "Let's start building! For help and inspiration, head over to [docs.streamlit.io](https://docs.streamlit.io/)."
-)
+# Set application layout
+st.set_page_config(page_title="Personal Finance & Payroll Simulator", layout="wide")
+
+# Sidebar Global Navigation
+st.sidebar.title("Navigation")
+page = st.sidebar.radio("Select Module:", [
+    "Payroll & Bonus Calculator", 
+    "Private Pension Projection",
+    "MMF Growth Projection",
+    "Active Stock Portfolio Tracker"
+])
+st.sidebar.divider()
+
+# =====================================================================
+# 1. PAYROLL & BONUS CALCULATOR
+# =====================================================================
+if page == "Payroll & Bonus Calculator":
+    st.title("Dynamic Payroll & Bonus Calculator")
+    
+    st.sidebar.header("Statutory & Tax Configuration")
+
+    with st.sidebar.expander("PAYE Tax Brackets", expanded=False):
+        st.caption("Adjust thresholds or rates to reflect changes in tax law.")
+        default_brackets = pd.DataFrame([
+            {"Band": "Band 1", "Lower Limit": 0.0, "Upper Limit": 24000.0, "Rate (%)": 10.0},
+            {"Band": "Band 2", "Lower Limit": 24000.0, "Upper Limit": 32333.0, "Rate (%)": 25.0},
+            {"Band": "Band 3", "Lower Limit": 32333.0, "Upper Limit": 500000.0, "Rate (%)": 30.0},
+            {"Band": "Band 4", "Lower Limit": 500000.0, "Upper Limit": 800000.0, "Rate (%)": 32.5},
+            {"Band": "Band 5", "Lower Limit": 800000.0, "Upper Limit": np.inf, "Rate (%)": 35.0},
+        ])
+        
+        edited_brackets_df = st.data_editor(
+            default_brackets,
+            num_rows="dynamic",
+            column_config={
+                "Lower Limit": st.column_config.NumberColumn(format="KES %.2f"),
+                "Upper Limit": st.column_config.NumberColumn(format="KES %.2f"),
+                "Rate (%)": st.column_config.NumberColumn(format="%.1f%%"),
+            },
+            use_container_width=True
+        )
+
+    with st.sidebar.expander("Relief & Statutory Rates", expanded=True):
+        personal_relief = st.number_input("Monthly Personal Relief (KES)", value=2400.0, step=100.0)
+        shif_rate = st.number_input("SHIF Rate (%)", value=2.75, step=0.25) / 100.0
+        housing_levy_rate = st.number_input("Housing Levy Rate (%)", value=1.50, step=0.25) / 100.0
+        nssf_tier1_input = st.number_input("NSSF Tier 1 (KES)", value=540.0, step=60.0)
+        nssf_tier2_input = st.number_input("NSSF Tier 2 (KES)", value=5940.0, step=60.0)
+        pension_pct = st.number_input("Total Pension Target (% of Basic)", value=10.0, step=0.5) / 100.0
+
+    def calculate_dynamic_paye(taxable_income, brackets_df):
+        if taxable_income <= 0:
+            return 0.0
+        tax = 0.0
+        for _, row in brackets_df.iterrows():
+            lower = float(row["Lower Limit"])
+            upper = float(row["Upper Limit"]) if pd.notnull(row["Upper Limit"]) else np.inf
+            rate = float(row["Rate (%)"]) / 100.0
+            
+            if taxable_income > lower:
+                taxable_in_bracket = min(taxable_income, upper) - lower
+                tax += taxable_in_bracket * rate
+            else:
+                break
+        return tax
+
+    # Payroll Input Fields
+    col_in1, col_in2, col_in3 = st.columns(3)
+    with col_in1:
+        basic_salary = st.number_input("Basic Salary (KES)", value=235000.0, step=5000.0)
+    with col_in2:
+        transport_allowance = st.number_input("Transport Allowance (KES)", value=25000.0, step=1000.0)
+    with col_in3:
+        bonus_amount = st.number_input("Bonus Amount (KES)", value=0.0, step=5000.0)
+
+    col_ded1, col_ded2 = st.columns(2)
+    with col_ded1:
+        meals_deduction = st.number_input("Meals / Other Deductions (KES)", value=3183.75, step=100.0)
+    with col_ded2:
+        pension_arrears = st.number_input("Pension Arrears Recovery (KES)", value=0.0, step=1000.0)
+
+    standard_gross = basic_salary + transport_allowance
+    total_gross = standard_gross + bonus_amount
+
+    total_nssf = nssf_tier1_input + nssf_tier2_input
+    target_pension = basic_salary * pension_pct
+    private_pension = max(0.0, target_pension - nssf_tier2_input)
+    total_pension_deductions = total_nssf + private_pension + pension_arrears
+
+    def render_payroll_tab(shif_base, housing_base):
+        calc_shif = shif_base * shif_rate
+        calc_housing = housing_base * housing_levy_rate
+        
+        taxable_pay = total_gross - calc_shif - calc_housing - total_pension_deductions
+        tax_charged = calculate_dynamic_paye(taxable_pay, edited_brackets_df)
+        paye = max(0.0, tax_charged - personal_relief)
+        
+        total_deductions = (
+            total_nssf 
+            + private_pension 
+            + pension_arrears 
+            + calc_shif 
+            + calc_housing 
+            + paye 
+            + meals_deduction
+        )
+        net_pay = total_gross - total_deductions
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Total Gross Pay", f"KES {total_gross:,.2f}")
+        m2.metric("Taxable Pay", f"KES {taxable_pay:,.2f}")
+        m3.metric("Total Deductions", f"KES {total_deductions:,.2f}")
+        m4.metric("Net Take-Home Pay", f"KES {net_pay:,.2f}")
+        
+        st.markdown("---")
+        breakdown_data = [
+            {"Category": "Earnings", "Item": "Basic Salary", "Amount (KES)": basic_salary},
+            {"Category": "Earnings", "Item": "Transport Allowance", "Amount (KES)": transport_allowance},
+            {"Category": "Earnings", "Item": "Bonus", "Amount (KES)": bonus_amount},
+            {"Category": "Earnings", "Item": "TOTAL GROSS PAY", "Amount (KES)": total_gross},
+            {"Category": "Statutory", "Item": f"NSSF Tier 1 & 2 ({total_nssf:,.2f})", "Amount (KES)": total_nssf},
+            {"Category": "Statutory", "Item": f"S.H.I.F ({shif_rate*100:.2f}% on {shif_base:,.2f})", "Amount (KES)": calc_shif},
+            {"Category": "Statutory", "Item": f"Housing Levy ({housing_levy_rate*100:.2f}% on {housing_base:,.2f})", "Amount (KES)": calc_housing},
+            {"Category": "Tax Calculation", "Item": "Taxable Pay", "Amount (KES)": taxable_pay},
+            {"Category": "Tax Calculation", "Item": "Tax Charged (Pre-Relief)", "Amount (KES)": tax_charged},
+            {"Category": "Tax Calculation", "Item": "Personal Relief", "Amount (KES)": -personal_relief},
+            {"Category": "Tax Calculation", "Item": "P.A.Y.E Payable", "Amount (KES)": paye},
+            {"Category": "Other Deductions", "Item": "Private Pension Contribution", "Amount (KES)": private_pension},
+            {"Category": "Other Deductions", "Item": "Pension Arrears Recovery", "Amount (KES)": pension_arrears},
+            {"Category": "Other Deductions", "Item": "Meals & Miscellaneous", "Amount (KES)": meals_deduction},
+            {"Category": "Summary", "Item": "TOTAL DEDUCTIONS", "Amount (KES)": total_deductions},
+            {"Category": "Summary", "Item": "NET PAY", "Amount (KES)": net_pay},
+        ]
+        
+        df_display = pd.DataFrame(breakdown_data)
+        df_display["Amount (KES)"] = df_display["Amount (KES)"].apply(lambda x: f"{x:,.2f}")
+        st.dataframe(df_display, use_container_width=True, hide_index=True)
+
+    tab_paye_only, tab_paye_and_statutory = st.tabs([
+        "Tab 1: Bonus in PAYE Only",
+        "Tab 2: Bonus in PAYE & Statutory Deductions"
+    ])
+
+    with tab_paye_only:
+        st.subheader("Scenario A: Bonus Subject to PAYE Only")
+        render_payroll_tab(shif_base=standard_gross, housing_base=standard_gross)
+
+    with tab_paye_and_statutory:
+        st.subheader("Scenario B: Bonus Subject to PAYE & All Statutory Levies")
+        render_payroll_tab(shif_base=total_gross, housing_base=total_gross)
+
+
+# =====================================================================
+# 2. LONG-TERM PRIVATE PENSION PROJECTION
+# =====================================================================
+elif page == "Private Pension Projection":
+    st.title("Private Pension Accumulation & Growth Projection")
+    
+    st.sidebar.header("Simulation Parameters")
+    current_age_2026 = st.sidebar.number_input("Age in 2026", value=26, min_value=18, max_value=70)
+    retire_age = st.sidebar.number_input("Retirement Age", value=60, min_value=current_age_2026, max_value=75)
+    annual_interest = st.sidebar.slider("Declared Annual Interest Rate (%)", min_value=4.0, max_value=18.0, value=11.0, step=0.5) / 100.0
+    
+    st.sidebar.divider()
+    st.sidebar.subheader("Backlog Recovery Settings")
+    recovery_months = st.sidebar.number_input("Recovery Duration (Months)", value=4, min_value=0, max_value=24)
+    recovery_amount = st.sidebar.number_input("Monthly Arrears Deduction (KES)", value=11875.0, step=100.0)
+    employer_matches_arrears = st.sidebar.checkbox("Employer Matches Arrears", value=False)
+    
+    st.sidebar.divider()
+    view_type = st.sidebar.radio("Table Display Mode:", ["Annual View", "Monthly View (Detailed)"])
+
+    col_core1, col_core2, col_core3 = st.columns(3)
+    starting_basic = col_core1.number_input("Starting Basic Salary (KES)", value=235000.0, step=5000.0)
+    pension_target_pct = col_core2.number_input("Target Pension % (Inclusive of Tier 2)", value=10.0, step=1.0) / 100.0
+    tax_exempt_limit = 30000.0 
+    nssf_tier2 = col_core3.number_input("Static NSSF Tier 2 Deduction (KES)", value=5940.0, step=100.0)
+    employer_match_rate = col_core3.number_input("Employer Match Rate (%)", value=100.0, step=10.0) / 100.0
+
+    st.markdown("### Salary Escalation Engine")
+    st.caption("Salary increases and promotional milestones automatically trigger every **February**, aligning with your birthday and anniversary month.")
+    
+    esc_col1, esc_col2 = st.columns([1, 2])
+    with esc_col1:
+        base_annual_growth = st.number_input("Baseline Annual Salary Increase (%)", value=5.0, step=1.0) / 100.0
+    with esc_col2:
+        default_adjustments = pd.DataFrame([
+            {"Trigger Age": 30, "Adjustment Type": "Percentage", "Value": 15.0},
+            {"Trigger Age": 35, "Adjustment Type": "Fixed Amount (KES)", "Value": 80000.0},
+        ])
+        milestone_df = st.data_editor(
+            default_adjustments, 
+            num_rows="dynamic",
+            column_config={"Adjustment Type": st.column_config.SelectboxColumn(options=["Percentage", "Fixed Amount (KES)"])},
+            use_container_width=True
+        )
+
+    months_total = (retire_age - current_age_2026) * 12
+    monthly_interest_rate = (1 + annual_interest)**(1/12) - 1
+    current_basic = starting_basic
+    balance = 0.0
+    records = []
+    
+    # Starting projection in August 2026
+    start_date = pd.to_datetime('2026-08-01')
+    
+    # February 2026 Anchor Logic
+    birth_year = 2026 - current_age_2026
+    join_year = 2026
+    join_month = 2
+    
+    for m in range(months_total):
+        current_date = start_date + pd.DateOffset(months=m)
+        sim_age = current_date.year - birth_year if current_date.month >= 2 else current_date.year - birth_year - 1
+        yos = current_date.year - join_year if current_date.month >= join_month else current_date.year - join_year - 1
+        
+        # Increment basic salary in February
+        if m > 0 and current_date.month == 2:
+            current_basic *= (1 + base_annual_growth)
+            milestones_for_age = milestone_df[milestone_df["Trigger Age"] == sim_age]
+            for _, row in milestones_for_age.iterrows():
+                val = float(row["Value"])
+                if pd.notna(val) and val > 0:
+                    if row["Adjustment Type"] == "Percentage":
+                        current_basic *= (1 + (val / 100.0))
+                    elif row["Adjustment Type"] == "Fixed Amount (KES)":
+                        current_basic += val
+        
+        target_amount = current_basic * pension_target_pct
+        ee_private = max(0.0, target_amount - nssf_tier2)
+        er_private = ee_private * employer_match_rate
+        
+        arrears_ee = recovery_amount if m < recovery_months else 0.0
+        arrears_er = recovery_amount * employer_match_rate if (m < recovery_months and employer_matches_arrears) else 0.0
+            
+        total_ee = ee_private + arrears_ee
+        total_er = er_private + arrears_er
+        monthly_inflow = total_ee + total_er
+        
+        interest_earned = balance * monthly_interest_rate
+        balance += interest_earned + monthly_inflow
+        
+        records.append({
+            "Date": current_date.strftime('%Y-%b'), "Year": current_date.year, "Age": sim_age, "Years of Service": yos,
+            "Potential Basic Salary": current_basic, "Employee Contribution": total_ee, "Employer Match": total_er,
+            "Interest Earned": interest_earned, "Closing Balance": balance, "Tax Limit Exceeded": total_ee > tax_exempt_limit
+        })
+
+    results_df = pd.DataFrame(records)
+    if not results_df.empty:
+        st.divider()
+        st.markdown(f"### Projection Summary at Age {retire_age}")
+        
+        if results_df["Tax Limit Exceeded"].any():
+            st.warning(f"**Tax Note:** Employee contribution exceeds the KES 30,000 monthly tax-deductible limit at certain points in this model. The excess portion will be subject to P.A.Y.E.")
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Final Pension Balance", f"KES {results_df['Closing Balance'].iloc[-1]:,.0f}")
+        m2.metric("Total Employee Contrib.", f"KES {results_df['Employee Contribution'].sum():,.0f}")
+        m3.metric("Total Employer Match", f"KES {results_df['Employer Match'].sum():,.0f}")
+        m4.metric("Total Interest Earned", f"KES {results_df['Interest Earned'].sum():,.0f}")
+        
+        annual_chart_data = results_df.groupby("Year").last().reset_index()
+        annual_chart_data["Cumulative Contributions"] = (
+            results_df.groupby("Year")["Employee Contribution"].sum().cumsum() + 
+            results_df.groupby("Year")["Employer Match"].sum().cumsum()
+        )
+        annual_chart_data = annual_chart_data.set_index("Year")
+        
+        st.markdown("#### Growth Trajectory")
+        st.line_chart(annual_chart_data, y=["Closing Balance", "Cumulative Contributions"], use_container_width=True)
+        
+        st.markdown(f"#### Detailed Actuarial Table ({view_type})")
+        if view_type == "Annual View":
+            display_df = results_df.groupby("Year").agg({
+                "Age": "last", "Years of Service": "last", "Potential Basic Salary": "last",
+                "Employee Contribution": "sum", "Employer Match": "sum", "Interest Earned": "sum", "Closing Balance": "last"
+            }).reset_index()
+        else:
+            display_df = results_df.copy()
+            
+        for col in display_df.columns:
+            if col not in ["Date", "Year", "Age", "Years of Service", "Tax Limit Exceeded"]:
+                display_df[col] = display_df[col].apply(lambda x: f"KES {x:,.0f}")
+        st.dataframe(display_df, use_container_width=True, hide_index=True)
+
+
+# =====================================================================
+# 3. MMF GROWTH PROJECTION
+# =====================================================================
+elif page == "MMF Growth Projection":
+    st.title("Money Market Fund (MMF) Growth Simulator")
+    
+    st.sidebar.header("MMF Parameters")
+    initial_balance = st.sidebar.number_input("Starting Balance (KES)", value=644000.0, step=10000.0)
+    annual_rate = st.sidebar.slider("Annual Interest Rate (%)", min_value=1.0, max_value=20.0, value=8.0, step=0.25) / 100.0
+    tax_rate = st.sidebar.number_input("Withholding Tax on Interest (%)", value=15.0, step=1.0) / 100.0
+    proj_years = st.sidebar.number_input("Projection Duration (Years)", value=5, min_value=1, max_value=30)
+    
+    st.sidebar.divider()
+    view_type = st.sidebar.radio("Table Display Mode:", ["Annual View", "Monthly View (Detailed)"])
+
+    st.markdown("### Contribution Schedule")
+    st.caption("Set your baseline monthly contribution. You can schedule adjustments over time using the table below.")
+    
+    col_mmf1, col_mmf2 = st.columns([1, 2])
+    with col_mmf1:
+        base_contribution = st.number_input("Monthly Contribution (KES)", value=15000.0, step=1000.0)
+        
+    with col_mmf2:
+        st.markdown("**Future Contribution Adjustments**")
+        default_mmf_adjustments = pd.DataFrame([
+            {"Effective Year": 2027, "Effective Month": 1, "New Contribution (KES)": 15000.0},
+        ])
+        mmf_adj_df = st.data_editor(
+            default_mmf_adjustments,
+            num_rows="dynamic",
+            use_container_width=True
+        )
+
+    # Simulation begins end of September 2026
+    start_date = pd.to_datetime('2026-09-30')
+    months_total = proj_years * 12
+    
+    balance = initial_balance
+    records = []
+    current_contribution = base_contribution
+    
+    adj_dict = {}
+    for _, row in mmf_adj_df.iterrows():
+        try:
+            y = int(row["Effective Year"])
+            m = int(row["Effective Month"])
+            val = float(row["New Contribution (KES)"])
+            adj_dict[(y, m)] = val
+        except (ValueError, TypeError):
+            continue
+
+    for i in range(months_total):
+        current_date = start_date + pd.DateOffset(months=i)
+        current_date = current_date + pd.offsets.MonthEnd(0)
+        
+        y = current_date.year
+        m = current_date.month
+        
+        if (y, m) in adj_dict:
+            current_contribution = adj_dict[(y, m)]
+            
+        days_in_month = current_date.days_in_month
+        
+        # Daily interest accrual on closing balances compounded monthly
+        gross_interest = balance * (((1 + annual_rate / 365.0)**days_in_month) - 1)
+        tax_deduction = gross_interest * tax_rate
+        net_interest = gross_interest - tax_deduction
+        
+        balance += net_interest + current_contribution
+        
+        records.append({
+            "Date": current_date.strftime('%Y-%b'), "Year": y,
+            "Monthly Contribution": current_contribution, "Gross Interest": gross_interest,
+            "Withholding Tax (15%)": tax_deduction, "Net Interest Earned": net_interest, "Closing Balance": balance
+        })
+
+    results_df = pd.DataFrame(records)
+    if not results_df.empty:
+        st.divider()
+        st.markdown(f"### MMF Projection Summary ({proj_years} Years)")
+        
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Final Net Balance", f"KES {results_df['Closing Balance'].iloc[-1]:,.0f}")
+        m2.metric("Total Principal Contributed", f"KES {results_df['Monthly Contribution'].sum():,.0f}")
+        m3.metric("Total Net Interest", f"KES {results_df['Net Interest Earned'].sum():,.0f}")
+        m4.metric("Total Tax Withheld", f"KES {results_df['Withholding Tax (15%)'].sum():,.0f}")
+        
+        annual_chart_data = results_df.groupby("Year").last().reset_index()
+        annual_chart_data["Cumulative Principal"] = initial_balance + results_df.groupby("Year")["Monthly Contribution"].sum().cumsum()
+        annual_chart_data = annual_chart_data.set_index("Year")
+        
+        st.markdown("#### Growth vs. Principal Trajectory")
+        st.line_chart(annual_chart_data, y=["Closing Balance", "Cumulative Principal"], use_container_width=True)
+        
+        st.markdown(f"#### Detailed Ledger ({view_type})")
+        if view_type == "Annual View":
+            display_df = results_df.groupby("Year").agg({
+                "Monthly Contribution": "sum", "Gross Interest": "sum", "Withholding Tax (15%)": "sum",
+                "Net Interest Earned": "sum", "Closing Balance": "last"
+            }).reset_index()
+            display_df.rename(columns={"Monthly Contribution": "Annual Contributions"}, inplace=True)
+        else:
+            display_df = results_df.drop(columns=["Year"])
+            
+        for col in display_df.columns:
+            if col not in ["Date", "Year"]:
+                display_df[col] = display_df[col].apply(lambda x: f"KES {x:,.2f}")
+        
+        st.dataframe(display_df, use_container_width=True, hide_index=True)
+
+
+# =====================================================================
+# 4. ACTIVE STOCK PORTFOLIO TRACKER
+# =====================================================================
+elif page == "Active Stock Portfolio Tracker":
+    st.title("Dynamic Stock Portfolio & Dividend Forecaster")
+    
+    st.markdown("### Portfolio Builder & Investment Strategy")
+    st.caption("Add new stocks, update your holdings, and set your target allocations. **Ensure allocations sum exactly to 100%.**")
+    
+    # Dynamic Editable Dataframe
+    default_portfolio = pd.DataFrame([
+        {"Ticker": "SCOM", "Shares": 1815.0, "Current Price (KES)": 37.00, "Target Allocation (%)": 40.0, "Est. Annual Appr. (%)": 5.0, "Est. Div Yield (%)": 6.0},
+        {"Ticker": "KEGN", "Shares": 2430.0, "Current Price (KES)": 11.00, "Target Allocation (%)": 20.0, "Est. Annual Appr. (%)": 3.0, "Est. Div Yield (%)": 8.0},
+        {"Ticker": "EQTY", "Shares": 485.0, "Current Price (KES)": 103.00, "Target Allocation (%)": 20.0, "Est. Annual Appr. (%)": 8.0, "Est. Div Yield (%)": 5.0},
+        {"Ticker": "KCB",  "Shares": 593.0, "Current Price (KES)": 96.50, "Target Allocation (%)": 20.0, "Est. Annual Appr. (%)": 7.0, "Est. Div Yield (%)": 6.5},
+    ])
+    
+    edited_port = st.data_editor(
+        default_portfolio, 
+        num_rows="dynamic", 
+        use_container_width=True,
+        column_config={
+            "Target Allocation (%)": st.column_config.NumberColumn(format="%.1f%%"),
+            "Est. Annual Appr. (%)": st.column_config.NumberColumn(format="%.1f%%"),
+            "Est. Div Yield (%)": st.column_config.NumberColumn(format="%.1f%%"),
+        }
+    )
+    
+    total_alloc = edited_port["Target Allocation (%)"].sum()
+    current_total_value = (edited_port["Shares"] * edited_port["Current Price (KES)"]).sum()
+    
+    st.metric("Current Portfolio Value (Baseline)", f"KES {current_total_value:,.2f}")
+    
+    if not np.isclose(total_alloc, 100.0):
+        st.error(f"**Allocation Error:** Your Target Allocations sum to {total_alloc}%. They must equal 100% to run the projection.")
+    
+    st.divider()
+    
+    st.markdown("### Simulation Parameters")
+    col_strat1, col_strat2, col_strat3, col_strat4 = st.columns(4)
+    monthly_investment = col_strat1.number_input("Monthly Investment (KES)", value=30000.0, step=5000.0)
+    proj_years_stocks = col_strat2.number_input("Projection Timeline (Years)", value=5, min_value=1, max_value=30)
+    reinvest_divs = col_strat3.checkbox("Reinvest Dividends (DRIP)", value=True)
+    view_type = col_strat4.radio("Table Display Mode:", ["Annual View", "Monthly View (Detailed)"])
+    
+    if np.isclose(total_alloc, 100.0):
+        months_total = proj_years_stocks * 12
+        
+        # Initialize tracking dictionary
+        port_dict = {}
+        for _, row in edited_port.iterrows():
+            ticker = str(row["Ticker"]).strip()
+            if ticker == "" or ticker == "nan": continue
+                
+            port_dict[ticker] = {
+                "value": float(row["Shares"]) * float(row["Current Price (KES)"]),
+                "alloc": float(row["Target Allocation (%)"]) / 100.0,
+                # Convert annual appreciation to a compounded monthly rate
+                "monthly_appr": (1 + float(row["Est. Annual Appr. (%)"]) / 100.0)**(1/12) - 1,
+                # Divide annual yield evenly across months
+                "monthly_yield": (float(row["Est. Div Yield (%)"]) / 100.0) / 12.0
+            }
+            
+        records = []
+        cum_divs = 0.0
+        start_date = pd.to_datetime('2026-09-01')
+        
+        for m in range(months_total):
+            current_date = start_date + pd.DateOffset(months=m)
+            month_divs = 0.0
+            total_val = 0.0
+            
+            record = {
+                "Date": current_date.strftime('%Y-%b'),
+                "Year": current_date.year
+            }
+            
+            for ticker, data in port_dict.items():
+                # Add monthly fresh capital
+                data["value"] += monthly_investment * data["alloc"]
+                # Capital Appreciation
+                data["value"] *= (1 + data["monthly_appr"])
+                # Dividend Accrual
+                div = data["value"] * data["monthly_yield"]
+                month_divs += div
+                
+                if reinvest_divs:
+                    data["value"] += div
+                    
+                total_val += data["value"]
+                record[f"{ticker} Value"] = data["value"]
+                
+            cum_divs += month_divs
+            
+            record["Total Portfolio Value"] = total_val
+            record["Dividends Earned"] = month_divs
+            record["Cumulative Dividends"] = cum_divs
+            
+            records.append(record)
+            
+        res_df = pd.DataFrame(records)
+        
+        st.divider()
+        st.markdown(f"### Projection Results ({proj_years_stocks} Years)")
+        
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Future Portfolio Value", f"KES {res_df['Total Portfolio Value'].iloc[-1]:,.0f}")
+        m2.metric("Total Fresh Capital Invested", f"KES {monthly_investment * months_total:,.0f}")
+        m3.metric("Total Dividends Generated", f"KES {res_df['Cumulative Dividends'].iloc[-1]:,.0f}")
+        
+        chart_data = res_df.groupby("Year").last().reset_index()
+        chart_data = chart_data.set_index("Year")
+        st.line_chart(chart_data[["Total Portfolio Value", "Cumulative Dividends"]], use_container_width=True)
+        
+        st.markdown(f"#### Portfolio Ledger ({view_type})")
+        if view_type == "Annual View":
+            agg_dict = {
+                "Total Portfolio Value": "last",
+                "Dividends Earned": "sum",
+                "Cumulative Dividends": "last"
+            }
+            for ticker in port_dict.keys():
+                agg_dict[f"{ticker} Value"] = "last"
+                
+            display_df = res_df.groupby("Year").agg(agg_dict).reset_index()
+            display_df.rename(columns={"Dividends Earned": "Annual Dividends Earned"}, inplace=True)
+        else:
+            display_df = res_df.drop(columns=["Year"])
+            
+        for col in display_df.columns:
+            if col not in ["Date", "Year"]:
+                display_df[col] = display_df[col].apply(lambda x: f"KES {x:,.0f}")
+                
+        st.dataframe(display_df, use_container_width=True, hide_index=True)
