@@ -1,4 +1,6 @@
 from datetime import datetime
+import json
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import requests
@@ -6,6 +8,113 @@ import streamlit as st
 
 # Set application layout
 st.set_page_config(page_title="Personal Finance & Payroll Simulator", layout="wide")
+
+# =====================================================================
+# PERSISTENCE ENGINE (Saves user edits to user_settings.json)
+# =====================================================================
+STATE_FILE = Path("user_settings.json")
+
+
+def get_default_state():
+    return {
+        "saved_at": None,
+        "payroll": {
+            "basic_salary": 235000.0,
+            "transport_allowance": 25000.0,
+            "bonus_amount": 0.0,
+            "meals_deduction": 3183.75,
+            "pension_arrears": 0.0,
+            "personal_relief": 2400.0,
+            "shif_rate": 2.75,
+            "housing_levy_rate": 1.50,
+            "nssf_tier1": 540.0,
+            "nssf_tier2": 5940.0,
+            "pension_pct": 10.0,
+            "brackets": [
+                {"Band": "Band 1", "Lower Limit": 0.0, "Upper Limit": 24000.0, "Rate (%)": 10.0},
+                {"Band": "Band 2", "Lower Limit": 24000.0, "Upper Limit": 32333.0, "Rate (%)": 25.0},
+                {"Band": "Band 3", "Lower Limit": 32333.0, "Upper Limit": 500000.0, "Rate (%)": 30.0},
+                {"Band": "Band 4", "Lower Limit": 500000.0, "Upper Limit": 800000.0, "Rate (%)": 32.5},
+                {"Band": "Band 5", "Lower Limit": 800000.0, "Upper Limit": None, "Rate (%)": 35.0},
+            ],
+        },
+        "pension": {
+            "current_age_2026": 26,
+            "retire_age": 60,
+            "annual_interest": 11.0,
+            "recovery_months": 4,
+            "recovery_amount": 11875.0,
+            "employer_matches_arrears": False,
+            "starting_basic": 235000.0,
+            "pension_target_pct": 10.0,
+            "nssf_tier2": 5940.0,
+            "employer_match_rate": 100.0,
+            "base_annual_growth": 5.0,
+            "milestones": [
+                {"Trigger Age": 30, "Adjustment Type": "Percentage", "Value": 15.0},
+                {"Trigger Age": 35, "Adjustment Type": "Fixed Amount (KES)", "Value": 80000.0},
+            ],
+        },
+        "mmf": {
+            "initial_balance": 644000.0,
+            "annual_rate": 8.0,
+            "tax_rate": 15.0,
+            "proj_years": 5,
+            "base_contribution": 15000.0,
+            "adjustments": [
+                {"Effective Year": 2027, "Effective Month": 1, "New Contribution (KES)": 15000.0},
+            ],
+        },
+        "stocks": {
+            "monthly_investment": 30000.0,
+            "proj_years_stocks": 5,
+            "reinvest_divs": True,
+            "portfolio": [
+                {"Ticker": "SCOM", "Shares": 1815.0, "Current Price (KES)": 37.00, "Target Allocation (%)": 40.0, "Est. Annual Appr. (%)": 5.0, "Est. Div Yield (%)": 6.0},
+                {"Ticker": "KEGN", "Shares": 2430.0, "Current Price (KES)": 11.00, "Target Allocation (%)": 20.0, "Est. Annual Appr. (%)": 3.0, "Est. Div Yield (%)": 8.0},
+                {"Ticker": "EQTY", "Shares": 485.0, "Current Price (KES)": 103.00, "Target Allocation (%)": 20.0, "Est. Annual Appr. (%)": 8.0, "Est. Div Yield (%)": 5.0},
+                {"Ticker": "KCB",  "Shares": 593.0, "Current Price (KES)": 96.50, "Target Allocation (%)": 20.0, "Est. Annual Appr. (%)": 7.0, "Est. Div Yield (%)": 6.5},
+            ],
+        },
+    }
+
+
+def _df_to_json_records(df):
+    """Converts a DataFrame into JSON-safe records (turning inf/NaN into None)."""
+    clean_df = df.copy().replace([np.inf, -np.inf], np.nan)
+    return clean_df.where(pd.notnull(clean_df), None).to_dict(orient="records")
+
+
+def load_app_state():
+    defaults = get_default_state()
+    if STATE_FILE.exists():
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            for section in ["payroll", "pension", "mmf", "stocks"]:
+                if section in saved and isinstance(saved[section], dict):
+                    defaults[section].update(saved[section])
+            defaults["saved_at"] = saved.get("saved_at")
+        except Exception:
+            pass
+    return defaults
+
+
+def save_app_state(state):
+    state["saved_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+        return True
+    except Exception as exc:
+        st.sidebar.error(f"Could not save settings: {exc}")
+        return False
+
+
+if "app_state" not in st.session_state:
+    st.session_state["app_state"] = load_app_state()
+
+app_state = st.session_state["app_state"]
 
 
 # =====================================================================
@@ -47,7 +156,6 @@ def fetch_nse_prices(tickers, rapidapi_key="", rapidapi_host=""):
             resp.raise_for_status()
             payload = resp.json()
 
-            # Normalize common list / dict JSON shapes
             rows = (
                 payload
                 if isinstance(payload, list)
@@ -86,7 +194,9 @@ def fetch_nse_prices(tickers, rapidapi_key="", rapidapi_host=""):
     return prices, f"RapidAPI ({clean_host})", timestamp, last_error
 
 
-# Sidebar Global Navigation
+# =====================================================================
+# SIDEBAR GLOBAL NAVIGATION & SAVE CONTROLS
+# =====================================================================
 st.sidebar.title("Navigation")
 page = st.sidebar.radio("Select Module:", [
     "Payroll & Bonus Calculator",
@@ -94,6 +204,27 @@ page = st.sidebar.radio("Select Module:", [
     "MMF Growth Projection",
     "Active Stock Portfolio Tracker"
 ])
+
+st.sidebar.divider()
+col_save1, col_save2 = st.sidebar.columns(2)
+with col_save1:
+    if st.button("💾 Save All", use_container_width=True):
+        if save_app_state(app_state):
+            st.toast("Settings saved to user_settings.json!", icon="✅")
+with col_save2:
+    if st.button("🔄 Reset", use_container_width=True):
+        if STATE_FILE.exists():
+            STATE_FILE.unlink()
+        st.session_state["app_state"] = get_default_state()
+        if "portfolio_df" in st.session_state:
+            del st.session_state["portfolio_df"]
+        if "nse_status" in st.session_state:
+            del st.session_state["nse_status"]
+        st.toast("Reset to default values.", icon="↩️")
+        st.rerun()
+
+if app_state.get("saved_at"):
+    st.sidebar.caption(f"Last saved: {app_state['saved_at']}")
 st.sidebar.divider()
 
 # =====================================================================
@@ -101,18 +232,16 @@ st.sidebar.divider()
 # =====================================================================
 if page == "Payroll & Bonus Calculator":
     st.title("Dynamic Payroll & Bonus Calculator")
+    p = app_state["payroll"]
 
     st.sidebar.header("Statutory & Tax Configuration")
 
     with st.sidebar.expander("PAYE Tax Brackets", expanded=False):
         st.caption("Adjust thresholds or rates to reflect changes in tax law.")
-        default_brackets = pd.DataFrame([
-            {"Band": "Band 1", "Lower Limit": 0.0, "Upper Limit": 24000.0, "Rate (%)": 10.0},
-            {"Band": "Band 2", "Lower Limit": 24000.0, "Upper Limit": 32333.0, "Rate (%)": 25.0},
-            {"Band": "Band 3", "Lower Limit": 32333.0, "Upper Limit": 500000.0, "Rate (%)": 30.0},
-            {"Band": "Band 4", "Lower Limit": 500000.0, "Upper Limit": 800000.0, "Rate (%)": 32.5},
-            {"Band": "Band 5", "Lower Limit": 800000.0, "Upper Limit": np.inf, "Rate (%)": 35.0},
-        ])
+        default_brackets = pd.DataFrame(p["brackets"])
+        default_brackets["Upper Limit"] = default_brackets["Upper Limit"].apply(
+            lambda x: np.inf if x is None else float(x)
+        )
 
         edited_brackets_df = st.data_editor(
             default_brackets,
@@ -124,14 +253,26 @@ if page == "Payroll & Bonus Calculator":
             },
             use_container_width=True
         )
+        p["brackets"] = _df_to_json_records(edited_brackets_df)
 
     with st.sidebar.expander("Relief & Statutory Rates", expanded=True):
-        personal_relief = st.number_input("Monthly Personal Relief (KES)", value=2400.0, step=100.0)
-        shif_rate = st.number_input("SHIF Rate (%)", value=2.75, step=0.25) / 100.0
-        housing_levy_rate = st.number_input("Housing Levy Rate (%)", value=1.50, step=0.25) / 100.0
-        nssf_tier1_input = st.number_input("NSSF Tier 1 (KES)", value=540.0, step=60.0)
-        nssf_tier2_input = st.number_input("NSSF Tier 2 (KES)", value=5940.0, step=60.0)
-        pension_pct = st.number_input("Total Pension Target (% of Basic)", value=10.0, step=0.5) / 100.0
+        personal_relief = st.number_input("Monthly Personal Relief (KES)", value=float(p["personal_relief"]), step=100.0)
+        shif_rate_pct = st.number_input("SHIF Rate (%)", value=float(p["shif_rate"]), step=0.25)
+        housing_levy_pct = st.number_input("Housing Levy Rate (%)", value=float(p["housing_levy_rate"]), step=0.25)
+        nssf_tier1_input = st.number_input("NSSF Tier 1 (KES)", value=float(p["nssf_tier1"]), step=60.0)
+        nssf_tier2_input = st.number_input("NSSF Tier 2 (KES)", value=float(p["nssf_tier2"]), step=60.0)
+        pension_pct_val = st.number_input("Total Pension Target (% of Basic)", value=float(p["pension_pct"]), step=0.5)
+
+        p["personal_relief"] = personal_relief
+        p["shif_rate"] = shif_rate_pct
+        p["housing_levy_rate"] = housing_levy_pct
+        p["nssf_tier1"] = nssf_tier1_input
+        p["nssf_tier2"] = nssf_tier2_input
+        p["pension_pct"] = pension_pct_val
+
+        shif_rate = shif_rate_pct / 100.0
+        housing_levy_rate = housing_levy_pct / 100.0
+        pension_pct = pension_pct_val / 100.0
 
     def calculate_dynamic_paye(taxable_income, brackets_df):
         if taxable_income <= 0:
@@ -152,17 +293,23 @@ if page == "Payroll & Bonus Calculator":
     # Payroll Input Fields
     col_in1, col_in2, col_in3 = st.columns(3)
     with col_in1:
-        basic_salary = st.number_input("Basic Salary (KES)", value=235000.0, step=5000.0)
+        basic_salary = st.number_input("Basic Salary (KES)", value=float(p["basic_salary"]), step=5000.0)
     with col_in2:
-        transport_allowance = st.number_input("Transport Allowance (KES)", value=25000.0, step=1000.0)
+        transport_allowance = st.number_input("Transport Allowance (KES)", value=float(p["transport_allowance"]), step=1000.0)
     with col_in3:
-        bonus_amount = st.number_input("Bonus Amount (KES)", value=0.0, step=5000.0)
+        bonus_amount = st.number_input("Bonus Amount (KES)", value=float(p["bonus_amount"]), step=5000.0)
 
     col_ded1, col_ded2 = st.columns(2)
     with col_ded1:
-        meals_deduction = st.number_input("Meals / Other Deductions (KES)", value=3183.75, step=100.0)
+        meals_deduction = st.number_input("Meals / Other Deductions (KES)", value=float(p["meals_deduction"]), step=100.0)
     with col_ded2:
-        pension_arrears = st.number_input("Pension Arrears Recovery (KES)", value=0.0, step=1000.0)
+        pension_arrears = st.number_input("Pension Arrears Recovery (KES)", value=float(p["pension_arrears"]), step=1000.0)
+
+    p["basic_salary"] = basic_salary
+    p["transport_allowance"] = transport_allowance
+    p["bonus_amount"] = bonus_amount
+    p["meals_deduction"] = meals_deduction
+    p["pension_arrears"] = pension_arrears
 
     standard_gross = basic_salary + transport_allowance
     total_gross = standard_gross + bonus_amount
@@ -240,39 +387,37 @@ if page == "Payroll & Bonus Calculator":
 # =====================================================================
 elif page == "Private Pension Projection":
     st.title("Private Pension Accumulation & Growth Projection")
+    pen = app_state["pension"]
 
     st.sidebar.header("Simulation Parameters")
-    current_age_2026 = st.sidebar.number_input("Age in 2026", value=26, min_value=18, max_value=70)
-    retire_age = st.sidebar.number_input("Retirement Age", value=60, min_value=current_age_2026, max_value=75)
-    annual_interest = st.sidebar.slider("Declared Annual Interest Rate (%)", min_value=4.0, max_value=18.0, value=11.0, step=0.5) / 100.0
+    current_age_2026 = st.sidebar.number_input("Age in 2026", value=int(pen["current_age_2026"]), min_value=18, max_value=70)
+    retire_age = st.sidebar.number_input("Retirement Age", value=int(pen["retire_age"]), min_value=current_age_2026, max_value=75)
+    annual_interest_pct = st.sidebar.slider("Declared Annual Interest Rate (%)", min_value=4.0, max_value=18.0, value=float(pen["annual_interest"]), step=0.5)
 
     st.sidebar.divider()
     st.sidebar.subheader("Backlog Recovery Settings")
-    recovery_months = st.sidebar.number_input("Recovery Duration (Months)", value=4, min_value=0, max_value=24)
-    recovery_amount = st.sidebar.number_input("Monthly Arrears Deduction (KES)", value=11875.0, step=100.0)
-    employer_matches_arrears = st.sidebar.checkbox("Employer Matches Arrears", value=False)
+    recovery_months = st.sidebar.number_input("Recovery Duration (Months)", value=int(pen["recovery_months"]), min_value=0, max_value=24)
+    recovery_amount = st.sidebar.number_input("Monthly Arrears Deduction (KES)", value=float(pen["recovery_amount"]), step=100.0)
+    employer_matches_arrears = st.sidebar.checkbox("Employer Matches Arrears", value=bool(pen["employer_matches_arrears"]))
 
     st.sidebar.divider()
     view_type = st.sidebar.radio("Table Display Mode:", ["Annual View", "Monthly View (Detailed)"])
 
     col_core1, col_core2, col_core3 = st.columns(3)
-    starting_basic = col_core1.number_input("Starting Basic Salary (KES)", value=235000.0, step=5000.0)
-    pension_target_pct = col_core2.number_input("Target Pension % (Inclusive of Tier 2)", value=10.0, step=1.0) / 100.0
+    starting_basic = col_core1.number_input("Starting Basic Salary (KES)", value=float(pen["starting_basic"]), step=5000.0)
+    pension_target_pct_val = col_core2.number_input("Target Pension % (Inclusive of Tier 2)", value=float(pen["pension_target_pct"]), step=1.0)
     tax_exempt_limit = 30000.0
-    nssf_tier2 = col_core3.number_input("Static NSSF Tier 2 Deduction (KES)", value=5940.0, step=100.0)
-    employer_match_rate = col_core3.number_input("Employer Match Rate (%)", value=100.0, step=10.0) / 100.0
+    nssf_tier2 = col_core3.number_input("Static NSSF Tier 2 Deduction (KES)", value=float(pen["nssf_tier2"]), step=100.0)
+    employer_match_pct = col_core3.number_input("Employer Match Rate (%)", value=float(pen["employer_match_rate"]), step=10.0)
 
     st.markdown("### Salary Escalation Engine")
     st.caption("Salary increases and promotional milestones automatically trigger every **February**, aligning with your birthday and anniversary month.")
 
     esc_col1, esc_col2 = st.columns([1, 2])
     with esc_col1:
-        base_annual_growth = st.number_input("Baseline Annual Salary Increase (%)", value=5.0, step=1.0) / 100.0
+        base_annual_growth_pct = st.number_input("Baseline Annual Salary Increase (%)", value=float(pen["base_annual_growth"]), step=1.0)
     with esc_col2:
-        default_adjustments = pd.DataFrame([
-            {"Trigger Age": 30, "Adjustment Type": "Percentage", "Value": 15.0},
-            {"Trigger Age": 35, "Adjustment Type": "Fixed Amount (KES)", "Value": 80000.0},
-        ])
+        default_adjustments = pd.DataFrame(pen["milestones"])
         milestone_df = st.data_editor(
             default_adjustments,
             num_rows="dynamic",
@@ -280,16 +425,33 @@ elif page == "Private Pension Projection":
             use_container_width=True
         )
 
+    pen.update({
+        "current_age_2026": current_age_2026,
+        "retire_age": retire_age,
+        "annual_interest": annual_interest_pct,
+        "recovery_months": recovery_months,
+        "recovery_amount": recovery_amount,
+        "employer_matches_arrears": employer_matches_arrears,
+        "starting_basic": starting_basic,
+        "pension_target_pct": pension_target_pct_val,
+        "nssf_tier2": nssf_tier2,
+        "employer_match_rate": employer_match_pct,
+        "base_annual_growth": base_annual_growth_pct,
+        "milestones": _df_to_json_records(milestone_df),
+    })
+
+    annual_interest = annual_interest_pct / 100.0
+    pension_target_pct = pension_target_pct_val / 100.0
+    employer_match_rate = employer_match_pct / 100.0
+    base_annual_growth = base_annual_growth_pct / 100.0
+
     months_total = (retire_age - current_age_2026) * 12
     monthly_interest_rate = (1 + annual_interest)**(1/12) - 1
     current_basic = starting_basic
     balance = 0.0
     records = []
 
-    # Starting projection in August 2026
     start_date = pd.to_datetime('2026-08-01')
-
-    # February 2026 Anchor Logic
     birth_year = 2026 - current_age_2026
     join_year = 2026
     join_month = 2
@@ -299,13 +461,12 @@ elif page == "Private Pension Projection":
         sim_age = current_date.year - birth_year if current_date.month >= 2 else current_date.year - birth_year - 1
         yos = current_date.year - join_year if current_date.month >= join_month else current_date.year - join_year - 1
 
-        # Increment basic salary in February
         if m > 0 and current_date.month == 2:
             current_basic *= (1 + base_annual_growth)
             milestones_for_age = milestone_df[milestone_df["Trigger Age"] == sim_age]
             for _, row in milestones_for_age.iterrows():
-                val = float(row["Value"])
-                if pd.notna(val) and val > 0:
+                val = float(row["Value"]) if pd.notnull(row["Value"]) else 0.0
+                if val > 0:
                     if row["Adjustment Type"] == "Percentage":
                         current_basic *= (1 + (val / 100.0))
                     elif row["Adjustment Type"] == "Fixed Amount (KES)":
@@ -375,12 +536,13 @@ elif page == "Private Pension Projection":
 # =====================================================================
 elif page == "MMF Growth Projection":
     st.title("Money Market Fund (MMF) Growth Simulator")
+    mmf = app_state["mmf"]
 
     st.sidebar.header("MMF Parameters")
-    initial_balance = st.sidebar.number_input("Starting Balance (KES)", value=644000.0, step=10000.0)
-    annual_rate = st.sidebar.slider("Annual Interest Rate (%)", min_value=1.0, max_value=20.0, value=8.0, step=0.25) / 100.0
-    tax_rate = st.sidebar.number_input("Withholding Tax on Interest (%)", value=15.0, step=1.0) / 100.0
-    proj_years = st.sidebar.number_input("Projection Duration (Years)", value=5, min_value=1, max_value=30)
+    initial_balance = st.sidebar.number_input("Starting Balance (KES)", value=float(mmf["initial_balance"]), step=10000.0)
+    annual_rate_pct = st.sidebar.slider("Annual Interest Rate (%)", min_value=1.0, max_value=20.0, value=float(mmf["annual_rate"]), step=0.25)
+    tax_rate_pct = st.sidebar.number_input("Withholding Tax on Interest (%)", value=float(mmf["tax_rate"]), step=1.0)
+    proj_years = st.sidebar.number_input("Projection Duration (Years)", value=int(mmf["proj_years"]), min_value=1, max_value=30)
 
     st.sidebar.divider()
     view_type = st.sidebar.radio("Table Display Mode:", ["Annual View", "Monthly View (Detailed)"])
@@ -390,20 +552,29 @@ elif page == "MMF Growth Projection":
 
     col_mmf1, col_mmf2 = st.columns([1, 2])
     with col_mmf1:
-        base_contribution = st.number_input("Monthly Contribution (KES)", value=15000.0, step=1000.0)
+        base_contribution = st.number_input("Monthly Contribution (KES)", value=float(mmf["base_contribution"]), step=1000.0)
 
     with col_mmf2:
         st.markdown("**Future Contribution Adjustments**")
-        default_mmf_adjustments = pd.DataFrame([
-            {"Effective Year": 2027, "Effective Month": 1, "New Contribution (KES)": 15000.0},
-        ])
+        default_mmf_adjustments = pd.DataFrame(mmf["adjustments"])
         mmf_adj_df = st.data_editor(
             default_mmf_adjustments,
             num_rows="dynamic",
             use_container_width=True
         )
 
-    # Simulation begins end of September 2026
+    mmf.update({
+        "initial_balance": initial_balance,
+        "annual_rate": annual_rate_pct,
+        "tax_rate": tax_rate_pct,
+        "proj_years": proj_years,
+        "base_contribution": base_contribution,
+        "adjustments": _df_to_json_records(mmf_adj_df),
+    })
+
+    annual_rate = annual_rate_pct / 100.0
+    tax_rate = tax_rate_pct / 100.0
+
     start_date = pd.to_datetime('2026-09-30')
     months_total = proj_years * 12
 
@@ -433,7 +604,6 @@ elif page == "MMF Growth Projection":
 
         days_in_month = current_date.days_in_month
 
-        # Daily interest accrual on closing balances compounded monthly
         gross_interest = balance * (((1 + annual_rate / 365.0)**days_in_month) - 1)
         tax_deduction = gross_interest * tax_rate
         net_interest = gross_interest - tax_deduction
@@ -482,10 +652,11 @@ elif page == "MMF Growth Projection":
 
 
 # =====================================================================
-# 4. ACTIVE STOCK PORTFOLIO TRACKER (WITH RAPIDAPI LIVE PRICES)
+# 4. ACTIVE STOCK PORTFOLIO TRACKER (WITH RAPIDAPI + PERSISTENCE)
 # =====================================================================
 elif page == "Active Stock Portfolio Tracker":
     st.title("Dynamic Stock Portfolio & Dividend Forecaster")
+    stk = app_state["stocks"]
 
     # Sidebar Live Data Settings
     st.sidebar.header("Live NSE Market Data (RapidAPI)")
@@ -504,14 +675,9 @@ elif page == "Active Stock Portfolio Tracker":
             placeholder="e.g. nairobi-stock-exchange-nse.p.rapidapi.com",
         )
 
-    # Initialize persistent portfolio state
+    # Initialize persistent portfolio state from saved settings
     if "portfolio_df" not in st.session_state:
-        st.session_state["portfolio_df"] = pd.DataFrame([
-            {"Ticker": "SCOM", "Shares": 1815.0, "Current Price (KES)": 37.00, "Target Allocation (%)": 40.0, "Est. Annual Appr. (%)": 5.0, "Est. Div Yield (%)": 6.0},
-            {"Ticker": "KEGN", "Shares": 2430.0, "Current Price (KES)": 11.00, "Target Allocation (%)": 20.0, "Est. Annual Appr. (%)": 3.0, "Est. Div Yield (%)": 8.0},
-            {"Ticker": "EQTY", "Shares": 485.0, "Current Price (KES)": 103.00, "Target Allocation (%)": 20.0, "Est. Annual Appr. (%)": 8.0, "Est. Div Yield (%)": 5.0},
-            {"Ticker": "KCB",  "Shares": 593.0, "Current Price (KES)": 96.50, "Target Allocation (%)": 20.0, "Est. Annual Appr. (%)": 7.0, "Est. Div Yield (%)": 6.5},
-        ])
+        st.session_state["portfolio_df"] = pd.DataFrame(stk["portfolio"])
 
     def apply_live_prices(clear_cache=False):
         if clear_cache:
@@ -528,6 +694,8 @@ elif page == "Active Stock Portfolio Tracker":
                 updated_count += 1
 
         st.session_state["portfolio_df"] = df
+        stk["portfolio"] = _df_to_json_records(df)
+        save_app_state(app_state)
         st.session_state["nse_status"] = {
             "source": source,
             "timestamp": ts,
@@ -560,7 +728,7 @@ elif page == "Active Stock Portfolio Tracker":
                 f"via **{status['source']}** at {status['timestamp']}."
             )
         if status["error"]:
-            st.warning(f"Live price note: {status['error']} (Keeping previous/default prices.)")
+            st.warning(f"Live price note: {status['error']} (Keeping previous/saved prices.)")
 
     # Dynamic Editable Dataframe
     edited_port = st.data_editor(
@@ -576,6 +744,7 @@ elif page == "Active Stock Portfolio Tracker":
         }
     )
     st.session_state["portfolio_df"] = edited_port
+    stk["portfolio"] = _df_to_json_records(edited_port)
 
     total_alloc = edited_port["Target Allocation (%)"].sum()
     current_total_value = (edited_port["Shares"] * edited_port["Current Price (KES)"]).sum()
@@ -589,10 +758,16 @@ elif page == "Active Stock Portfolio Tracker":
 
     st.markdown("### Simulation Parameters")
     col_strat1, col_strat2, col_strat3, col_strat4 = st.columns(4)
-    monthly_investment = col_strat1.number_input("Monthly Investment (KES)", value=30000.0, step=5000.0)
-    proj_years_stocks = col_strat2.number_input("Projection Timeline (Years)", value=5, min_value=1, max_value=30)
-    reinvest_divs = col_strat3.checkbox("Reinvest Dividends (DRIP)", value=True)
+    monthly_investment = col_strat1.number_input("Monthly Investment (KES)", value=float(stk["monthly_investment"]), step=5000.0)
+    proj_years_stocks = col_strat2.number_input("Projection Timeline (Years)", value=int(stk["proj_years_stocks"]), min_value=1, max_value=30)
+    reinvest_divs = col_strat3.checkbox("Reinvest Dividends (DRIP)", value=bool(stk["reinvest_divs"]))
     view_type = col_strat4.radio("Table Display Mode:", ["Annual View", "Monthly View (Detailed)"])
+
+    stk.update({
+        "monthly_investment": monthly_investment,
+        "proj_years_stocks": proj_years_stocks,
+        "reinvest_divs": reinvest_divs,
+    })
 
     if np.isclose(total_alloc, 100.0):
         months_total = proj_years_stocks * 12
