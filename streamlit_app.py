@@ -1,9 +1,116 @@
-import streamlit as st
-import pandas as pd
+import re
+from datetime import datetime
 import numpy as np
+import pandas as pd
+import requests
+import streamlit as st
+from bs4 import BeautifulSoup
 
 # Set application layout
 st.set_page_config(page_title="Personal Finance & Payroll Simulator", layout="wide")
+
+
+# =====================================================================
+# LIVE NSE PRICE FETCHER (Cached for 15 minutes)
+# =====================================================================
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_nse_prices(tickers, rapidapi_key="", rapidapi_host=""):
+    """
+    Fetches live NSE prices for the given list of tickers.
+    1. If a RapidAPI key & host are provided, queries the RapidAPI endpoint first.
+    2. Otherwise falls back to scraping https://www.nse.co.ke/.
+    Returns: (prices_dict, source_label, timestamp_str, error_msg)
+    """
+    target_tickers = {str(t).strip().upper() for t in tickers if str(t).strip()}
+    prices = {}
+    error_msg = None
+    source_label = "Manual / Cached Defaults"
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/120.0.0.0 Safari/537.36"
+        )
+    }
+
+    # --- Option A: RapidAPI (if key & host are supplied) ---
+    if rapidapi_key and rapidapi_host:
+        try:
+            url = f"https://{rapidapi_host}/"
+            api_headers = {
+                "x-rapidapi-key": rapidapi_key.strip(),
+                "x-rapidapi-host": rapidapi_host.strip(),
+            }
+            resp = requests.get(url, headers=api_headers, timeout=15)
+            resp.raise_for_status()
+            payload = resp.json()
+
+            # Normalize common list / dict JSON shapes
+            rows = (
+                payload
+                if isinstance(payload, list)
+                else payload.get("data", payload.get("stocks", []))
+            )
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                symbol = str(
+                    item.get("ticker")
+                    or item.get("symbol")
+                    or item.get("code")
+                    or ""
+                ).strip().upper()
+                raw_price = (
+                    item.get("price")
+                    or item.get("last_price")
+                    or item.get("close")
+                    or item.get("value")
+                )
+                if symbol in target_tickers and raw_price is not None:
+                    prices[symbol] = float(str(raw_price).replace(",", "").strip())
+
+            if prices:
+                return prices, f"RapidAPI ({rapidapi_host})", timestamp, None
+        except Exception as exc:
+            error_msg = f"RapidAPI failed ({exc}); trying NSE website fallback."
+
+    # --- Option B: Direct scrape from https://www.nse.co.ke/ ---
+    try:
+        resp = requests.get("https://www.nse.co.ke/", headers=headers, timeout=15)
+        resp.raise_for_status()
+        soup = BeautifulSoup(resp.text, "html.parser")
+
+        # Parse ticker/price pairs from page text & table/ticker elements
+        text_blobs = [el.get_text(" ", strip=True) for el in soup.find_all(["tr", "li", "div", "span"])]
+        for blob in text_blobs:
+            if len(blob) > 120:
+                continue
+            for ticker in target_tickers:
+                if ticker in prices:
+                    continue
+                # Matches patterns like "SCOM 37.00", "SCOM: 37.00", "SCOM KES 37.00"
+                match = re.search(
+                    rf"\b{re.escape(ticker)}\b\s*[:\-]?\s*(?:KES|KSh)?\s*(\d{{1,4}}(?:,\d{{3}})*(?:\.\d{{1,2}})?)",
+                    blob,
+                    flags=re.IGNORECASE,
+                )
+                if match:
+                    val = float(match.group(1).replace(",", ""))
+                    if val > 0:
+                        prices[ticker] = val
+
+        if prices:
+            source_label = "nse.co.ke (Live Scrape)"
+        elif not error_msg:
+            error_msg = "Connected to nse.co.ke, but no matching ticker prices were parsed."
+    except Exception as exc:
+        scrape_err = f"NSE site fetch failed: {exc}"
+        error_msg = f"{error_msg} | {scrape_err}" if error_msg else scrape_err
+
+    return prices, source_label, timestamp, error_msg
+
 
 # Sidebar Global Navigation
 st.sidebar.title("Navigation")
@@ -401,37 +508,102 @@ elif page == "MMF Growth Projection":
 
 
 # =====================================================================
-# 4. ACTIVE STOCK PORTFOLIO TRACKER
+# 4. ACTIVE STOCK PORTFOLIO TRACKER (WITH LIVE NSE PRICES)
 # =====================================================================
 elif page == "Active Stock Portfolio Tracker":
     st.title("Dynamic Stock Portfolio & Dividend Forecaster")
-    
-    st.markdown("### Portfolio Builder & Investment Strategy")
-    st.caption("Add new stocks, update your holdings, and set your target allocations. **Ensure allocations sum exactly to 100%.**")
-    
+
+    # Sidebar Live Data Settings
+    st.sidebar.header("Live NSE Market Data")
+    auto_fetch = st.sidebar.checkbox("Auto-fetch live prices on load", value=True)
+    with st.sidebar.expander("RapidAPI Settings (Optional)", expanded=False):
+        st.caption(
+            "Leave blank to scrape `nse.co.ke` directly, or provide your "
+            "RapidAPI key/host (also auto-reads `st.secrets['RAPIDAPI_KEY']` if set)."
+        )
+        default_key = st.secrets.get("RAPIDAPI_KEY", "") if hasattr(st, "secrets") else ""
+        default_host = st.secrets.get("RAPIDAPI_HOST", "") if hasattr(st, "secrets") else ""
+        rapidapi_key = st.text_input("RAPIDAPI_KEY", value=default_key, type="password")
+        rapidapi_host = st.text_input("RAPIDAPI_HOST", value=default_host, placeholder="e.g. nse-api.p.rapidapi.com")
+
+    # Initialize persistent portfolio state
+    if "portfolio_df" not in st.session_state:
+        st.session_state["portfolio_df"] = pd.DataFrame([
+            {"Ticker": "SCOM", "Shares": 1815.0, "Current Price (KES)": 37.00, "Target Allocation (%)": 40.0, "Est. Annual Appr. (%)": 5.0, "Est. Div Yield (%)": 6.0},
+            {"Ticker": "KEGN", "Shares": 2430.0, "Current Price (KES)": 11.00, "Target Allocation (%)": 20.0, "Est. Annual Appr. (%)": 3.0, "Est. Div Yield (%)": 8.0},
+            {"Ticker": "EQTY", "Shares": 485.0, "Current Price (KES)": 103.00, "Target Allocation (%)": 20.0, "Est. Annual Appr. (%)": 8.0, "Est. Div Yield (%)": 5.0},
+            {"Ticker": "KCB",  "Shares": 593.0, "Current Price (KES)": 96.50, "Target Allocation (%)": 20.0, "Est. Annual Appr. (%)": 7.0, "Est. Div Yield (%)": 6.5},
+        ])
+
+    def apply_live_prices(clear_cache=False):
+        if clear_cache:
+            fetch_nse_prices.clear()
+        df = st.session_state["portfolio_df"].copy()
+        tickers = df["Ticker"].dropna().astype(str).tolist()
+        live_prices, source, ts, err = fetch_nse_prices(tickers, rapidapi_key, rapidapi_host)
+
+        updated_count = 0
+        for idx, row in df.iterrows():
+            sym = str(row["Ticker"]).strip().upper()
+            if sym in live_prices:
+                df.at[idx, "Current Price (KES)"] = live_prices[sym]
+                updated_count += 1
+
+        st.session_state["portfolio_df"] = df
+        st.session_state["nse_status"] = {
+            "source": source,
+            "timestamp": ts,
+            "updated": updated_count,
+            "total": len([t for t in tickers if t.strip()]),
+            "error": err,
+        }
+
+    # Auto-fetch once on initial visit
+    if auto_fetch and "nse_status" not in st.session_state:
+        with st.spinner("Fetching live NSE prices..."):
+            apply_live_prices(clear_cache=False)
+
+    # Top Action Bar
+    col_hdr, col_btn = st.columns([4, 1])
+    with col_hdr:
+        st.markdown("### Portfolio Builder & Investment Strategy")
+        st.caption("Add new stocks, update your holdings, and set your target allocations. **Ensure allocations sum exactly to 100%.**")
+    with col_btn:
+        if st.button("🔄 Refresh Live Prices", use_container_width=True):
+            with st.spinner("Refreshing live NSE prices..."):
+                apply_live_prices(clear_cache=True)
+
+    # Live Fetch Status Banner
+    if "nse_status" in st.session_state:
+        status = st.session_state["nse_status"]
+        if status["updated"] > 0:
+            st.success(
+                f"Live prices updated for **{status['updated']}/{status['total']}** tickers "
+                f"via **{status['source']}** at {status['timestamp']}."
+            )
+        if status["error"]:
+            st.warning(f"Live price note: {status['error']} (Keeping previous/default prices for missing tickers.)")
+
     # Dynamic Editable Dataframe
-    default_portfolio = pd.DataFrame([
-        {"Ticker": "SCOM", "Shares": 1815.0, "Current Price (KES)": 37.00, "Target Allocation (%)": 40.0, "Est. Annual Appr. (%)": 5.0, "Est. Div Yield (%)": 6.0},
-        {"Ticker": "KEGN", "Shares": 2430.0, "Current Price (KES)": 11.00, "Target Allocation (%)": 20.0, "Est. Annual Appr. (%)": 3.0, "Est. Div Yield (%)": 8.0},
-        {"Ticker": "EQTY", "Shares": 485.0, "Current Price (KES)": 103.00, "Target Allocation (%)": 20.0, "Est. Annual Appr. (%)": 8.0, "Est. Div Yield (%)": 5.0},
-        {"Ticker": "KCB",  "Shares": 593.0, "Current Price (KES)": 96.50, "Target Allocation (%)": 20.0, "Est. Annual Appr. (%)": 7.0, "Est. Div Yield (%)": 6.5},
-    ])
-    
     edited_port = st.data_editor(
-        default_portfolio, 
-        num_rows="dynamic", 
+        st.session_state["portfolio_df"],
+        num_rows="dynamic",
         use_container_width=True,
+        key="portfolio_editor",
         column_config={
+            "Current Price (KES)": st.column_config.NumberColumn(format="KES %.2f"),
             "Target Allocation (%)": st.column_config.NumberColumn(format="%.1f%%"),
             "Est. Annual Appr. (%)": st.column_config.NumberColumn(format="%.1f%%"),
             "Est. Div Yield (%)": st.column_config.NumberColumn(format="%.1f%%"),
         }
     )
-    
+    # Persist user edits back to session_state
+    st.session_state["portfolio_df"] = edited_port
+
     total_alloc = edited_port["Target Allocation (%)"].sum()
     current_total_value = (edited_port["Shares"] * edited_port["Current Price (KES)"]).sum()
     
-    st.metric("Current Portfolio Value (Baseline)", f"KES {current_total_value:,.2f}")
+    st.metric("Current Portfolio Value (Live Baseline)", f"KES {current_total_value:,.2f}")
     
     if not np.isclose(total_alloc, 100.0):
         st.error(f"**Allocation Error:** Your Target Allocations sum to {total_alloc}%. They must equal 100% to run the projection.")
@@ -452,7 +624,8 @@ elif page == "Active Stock Portfolio Tracker":
         port_dict = {}
         for _, row in edited_port.iterrows():
             ticker = str(row["Ticker"]).strip()
-            if ticker == "" or ticker == "nan": continue
+            if ticker == "" or ticker == "nan":
+                continue
                 
             port_dict[ticker] = {
                 "value": float(row["Shares"]) * float(row["Current Price (KES)"]),
