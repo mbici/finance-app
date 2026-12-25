@@ -1,115 +1,79 @@
-import re
 from datetime import datetime
 import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
-from bs4 import BeautifulSoup
 
 # Set application layout
 st.set_page_config(page_title="Personal Finance & Payroll Simulator", layout="wide")
 
 
 # =====================================================================
-# LIVE NSE PRICE FETCHER (Cached for 15 minutes)
+# LIVE NSE PRICE FETCHER (RapidAPI Only, Cached for 15 minutes)
 # =====================================================================
 @st.cache_data(ttl=900, show_spinner=False)
 def fetch_nse_prices(tickers, rapidapi_key="", rapidapi_host=""):
     """
-    Fetches live NSE prices for the given list of tickers.
-    1. If a RapidAPI key & host are provided, queries the RapidAPI endpoint first.
-    2. Otherwise falls back to scraping https://www.nse.co.ke/.
+    Fetches live NSE prices exclusively via RapidAPI for the given list of tickers.
     Returns: (prices_dict, source_label, timestamp_str, error_msg)
     """
     target_tickers = {str(t).strip().upper() for t in tickers if str(t).strip()}
     prices = {}
-    error_msg = None
-    source_label = "Manual / Cached Defaults"
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/120.0.0.0 Safari/537.36"
+    if not rapidapi_key or not rapidapi_host:
+        return (
+            prices,
+            "Manual / Cached Defaults",
+            timestamp,
+            "RapidAPI key or host not set. Add them in the sidebar or .streamlit/secrets.toml.",
         )
-    }
 
-    # --- Option A: RapidAPI (if key & host are supplied) ---
-    if rapidapi_key and rapidapi_host:
-        try:
-            url = f"https://{rapidapi_host}/"
-            api_headers = {
-                "x-rapidapi-key": rapidapi_key.strip(),
-                "x-rapidapi-host": rapidapi_host.strip(),
-            }
-            resp = requests.get(url, headers=api_headers, timeout=15)
-            resp.raise_for_status()
-            payload = resp.json()
-
-            # Normalize common list / dict JSON shapes
-            rows = (
-                payload
-                if isinstance(payload, list)
-                else payload.get("data", payload.get("stocks", []))
-            )
-            for item in rows:
-                if not isinstance(item, dict):
-                    continue
-                symbol = str(
-                    item.get("ticker")
-                    or item.get("symbol")
-                    or item.get("code")
-                    or ""
-                ).strip().upper()
-                raw_price = (
-                    item.get("price")
-                    or item.get("last_price")
-                    or item.get("close")
-                    or item.get("value")
-                )
-                if symbol in target_tickers and raw_price is not None:
-                    prices[symbol] = float(str(raw_price).replace(",", "").strip())
-
-            if prices:
-                return prices, f"RapidAPI ({rapidapi_host})", timestamp, None
-        except Exception as exc:
-            error_msg = f"RapidAPI failed ({exc}); trying NSE website fallback."
-
-    # --- Option B: Direct scrape from https://www.nse.co.ke/ ---
     try:
-        resp = requests.get("https://www.nse.co.ke/", headers=headers, timeout=15)
+        url = f"https://{rapidapi_host.strip().replace('https://', '').replace('http://', '').strip('/')}/"
+        api_headers = {
+            "x-rapidapi-key": rapidapi_key.strip(),
+            "x-rapidapi-host": rapidapi_host.strip().replace("https://", "").replace("http://", "").strip("/"),
+        }
+        resp = requests.get(url, headers=api_headers, timeout=15)
         resp.raise_for_status()
-        soup = BeautifulSoup(resp.text, "html.parser")
+        payload = resp.json()
 
-        # Parse ticker/price pairs from page text & table/ticker elements
-        text_blobs = [el.get_text(" ", strip=True) for el in soup.find_all(["tr", "li", "div", "span"])]
-        for blob in text_blobs:
-            if len(blob) > 120:
+        # Normalize common list / dict JSON shapes
+        rows = (
+            payload
+            if isinstance(payload, list)
+            else payload.get("data", payload.get("stocks", []))
+        )
+        for item in rows:
+            if not isinstance(item, dict):
                 continue
-            for ticker in target_tickers:
-                if ticker in prices:
-                    continue
-                # Matches patterns like "SCOM 37.00", "SCOM: 37.00", "SCOM KES 37.00"
-                match = re.search(
-                    rf"\b{re.escape(ticker)}\b\s*[:\-]?\s*(?:KES|KSh)?\s*(\d{{1,4}}(?:,\d{{3}})*(?:\.\d{{1,2}})?)",
-                    blob,
-                    flags=re.IGNORECASE,
-                )
-                if match:
-                    val = float(match.group(1).replace(",", ""))
-                    if val > 0:
-                        prices[ticker] = val
+            symbol = str(
+                item.get("ticker")
+                or item.get("symbol")
+                or item.get("code")
+                or ""
+            ).strip().upper()
+            raw_price = (
+                item.get("price")
+                or item.get("last_price")
+                or item.get("close")
+                or item.get("value")
+            )
+            if symbol in target_tickers and raw_price is not None:
+                prices[symbol] = float(str(raw_price).replace(",", "").strip())
 
         if prices:
-            source_label = "nse.co.ke (Live Scrape)"
-        elif not error_msg:
-            error_msg = "Connected to nse.co.ke, but no matching ticker prices were parsed."
-    except Exception as exc:
-        scrape_err = f"NSE site fetch failed: {exc}"
-        error_msg = f"{error_msg} | {scrape_err}" if error_msg else scrape_err
+            return prices, f"RapidAPI ({rapidapi_host})", timestamp, None
 
-    return prices, source_label, timestamp, error_msg
+        return (
+            prices,
+            f"RapidAPI ({rapidapi_host})",
+            timestamp,
+            "Connected to RapidAPI, but no matching ticker prices were found in the response.",
+        )
+    except Exception as exc:
+        return prices, f"RapidAPI ({rapidapi_host})", timestamp, f"RapidAPI request failed: {exc}"
 
 
 # Sidebar Global Navigation
@@ -508,23 +472,27 @@ elif page == "MMF Growth Projection":
 
 
 # =====================================================================
-# 4. ACTIVE STOCK PORTFOLIO TRACKER (WITH LIVE NSE PRICES)
+# 4. ACTIVE STOCK PORTFOLIO TRACKER (WITH RAPIDAPI LIVE PRICES)
 # =====================================================================
 elif page == "Active Stock Portfolio Tracker":
     st.title("Dynamic Stock Portfolio & Dividend Forecaster")
 
     # Sidebar Live Data Settings
-    st.sidebar.header("Live NSE Market Data")
+    st.sidebar.header("Live NSE Market Data (RapidAPI)")
     auto_fetch = st.sidebar.checkbox("Auto-fetch live prices on load", value=True)
-    with st.sidebar.expander("RapidAPI Settings (Optional)", expanded=False):
+    with st.sidebar.expander("RapidAPI Credentials", expanded=False):
         st.caption(
-            "Leave blank to scrape `nse.co.ke` directly, or provide your "
-            "RapidAPI key/host (also auto-reads `st.secrets['RAPIDAPI_KEY']` if set)."
+            "Automatically reads `RAPIDAPI_KEY` and `RAPIDAPI_HOST` from "
+            "Streamlit Secrets if configured."
         )
         default_key = st.secrets.get("RAPIDAPI_KEY", "") if hasattr(st, "secrets") else ""
         default_host = st.secrets.get("RAPIDAPI_HOST", "") if hasattr(st, "secrets") else ""
         rapidapi_key = st.text_input("RAPIDAPI_KEY", value=default_key, type="password")
-        rapidapi_host = st.text_input("RAPIDAPI_HOST", value=default_host, placeholder="e.g. nse-api.p.rapidapi.com")
+        rapidapi_host = st.text_input(
+            "RAPIDAPI_HOST",
+            value=default_host,
+            placeholder="e.g. nairobi-stock-exchange-nse.p.rapidapi.com",
+        )
 
     # Initialize persistent portfolio state
     if "portfolio_df" not in st.session_state:
@@ -560,7 +528,7 @@ elif page == "Active Stock Portfolio Tracker":
 
     # Auto-fetch once on initial visit
     if auto_fetch and "nse_status" not in st.session_state:
-        with st.spinner("Fetching live NSE prices..."):
+        with st.spinner("Fetching live NSE prices from RapidAPI..."):
             apply_live_prices(clear_cache=False)
 
     # Top Action Bar
@@ -582,7 +550,7 @@ elif page == "Active Stock Portfolio Tracker":
                 f"via **{status['source']}** at {status['timestamp']}."
             )
         if status["error"]:
-            st.warning(f"Live price note: {status['error']} (Keeping previous/default prices for missing tickers.)")
+            st.warning(f"Live price note: {status['error']} (Keeping previous/default prices.)")
 
     # Dynamic Editable Dataframe
     edited_port = st.data_editor(
@@ -597,7 +565,6 @@ elif page == "Active Stock Portfolio Tracker":
             "Est. Div Yield (%)": st.column_config.NumberColumn(format="%.1f%%"),
         }
     )
-    # Persist user edits back to session_state
     st.session_state["portfolio_df"] = edited_port
 
     total_alloc = edited_port["Target Allocation (%)"].sum()
@@ -620,7 +587,6 @@ elif page == "Active Stock Portfolio Tracker":
     if np.isclose(total_alloc, 100.0):
         months_total = proj_years_stocks * 12
         
-        # Initialize tracking dictionary
         port_dict = {}
         for _, row in edited_port.iterrows():
             ticker = str(row["Ticker"]).strip()
@@ -630,9 +596,7 @@ elif page == "Active Stock Portfolio Tracker":
             port_dict[ticker] = {
                 "value": float(row["Shares"]) * float(row["Current Price (KES)"]),
                 "alloc": float(row["Target Allocation (%)"]) / 100.0,
-                # Convert annual appreciation to a compounded monthly rate
                 "monthly_appr": (1 + float(row["Est. Annual Appr. (%)"]) / 100.0)**(1/12) - 1,
-                # Divide annual yield evenly across months
                 "monthly_yield": (float(row["Est. Div Yield (%)"]) / 100.0) / 12.0
             }
             
@@ -651,11 +615,8 @@ elif page == "Active Stock Portfolio Tracker":
             }
             
             for ticker, data in port_dict.items():
-                # Add monthly fresh capital
                 data["value"] += monthly_investment * data["alloc"]
-                # Capital Appreciation
                 data["value"] *= (1 + data["monthly_appr"])
-                # Dividend Accrual
                 div = data["value"] * data["monthly_yield"]
                 month_divs += div
                 
